@@ -120,6 +120,41 @@ for(const [group, controls] of Object.entries(groups)){
     el(group).insertAdjacentHTML('beforeend', '<label class="control">'+('<span data-copy="'+name+'">'+name+'</span>')+'<output id="'+id+'Out">'+value+'</output><input id="'+id+'" type="range" min="'+min+'" max="'+max+'" value="'+value+'"></label>');
   }
 }
+// Every range has a directly editable number using the same constraints.
+function syncRangeNumber(id,force=false){
+  const range=el(id), number=el(id+'Out');
+  if(!number||number.type!=='number') return;
+  number.min=range.min;number.max=range.max;number.step=range.step||'1';
+  if(force||document.activeElement!==number) number.value=range.value;
+}
+document.querySelectorAll('aside input[type=range]').forEach(range=>{
+  const id=range.id, number=document.createElement('input');
+  number.type='number';number.id=id+'Out';number.dataset.range=id;
+  number.className='range-number';
+  const name=range.closest('label').querySelector('[data-copy]').dataset.copy;
+  number.dataset.ariaLabel=name;
+  number.setAttribute('aria-label',tr(name));
+  range.dataset.ariaLabel=name;
+  range.setAttribute('aria-label',tr(name));
+  const old=el(id+'Out');
+  if(old) old.replaceWith(number);
+  else range.before(number);
+  syncRangeNumber(id,true);
+  const apply=()=>range.dispatchEvent(new Event('input',{bubbles:true}));
+  number.addEventListener('input',()=>{
+    if(number.value===''||!number.validity.valid) return;
+    range.value=number.value;apply();
+  });
+  number.addEventListener('blur',()=>{
+    if(number.value!==''&&Number.isFinite(number.valueAsNumber)){
+      range.value=number.value;apply();
+    }
+    syncRangeNumber(id,true);
+  });
+  number.addEventListener('keydown',event=>{
+    if(event.key==='Enter'){event.preventDefault();number.blur();}
+  });
+});
 const warpIds=groups.warp.map(([id])=>id);
 const singleWarp=[100,100,0,0,0,0,0,0,28];
 let multiWarp=warpIds.map(val);
@@ -132,7 +167,7 @@ function syncWarp(){
   warpIds.forEach((id,i)=>{
     outgoing[i]=val(id);
     el(id).value=incoming[i];
-    el(id+'Out').textContent=incoming[i];
+    syncRangeNumber(id,true);
   });
   singleWarpActive=single;
 }
@@ -209,7 +244,7 @@ function syncScreen(){
   const colors=colorsFor(key);
   for(const id of screenIds){
     el(id).value=patch?.[id]??colors[id]??defaults[id];
-    if(el(id+'Out')) el(id+'Out').textContent=el(id).value;
+    syncRangeNumber(id,true);
   }
 }
 function targets(){
@@ -244,13 +279,13 @@ el('applyPalette').onclick=()=>{
   syncScreen();refresh();
 };
 el('clearPatch').onclick=()=>{patches.delete(el('target').value);syncScreen();refresh();};
-document.querySelectorAll('aside input:not([type=file]), aside select').forEach(control=>{
+document.querySelectorAll('aside input:not([type=file]):not([data-range]), aside select').forEach(control=>{
   control.addEventListener('input',()=>{
     const id=control.id;
+    syncRangeNumber(id);
     if(id==='seek'){ if(asset instanceof HTMLVideoElement) asset.currentTime=val(id); return; }
     if(id==='target') return;
     if(id==='variation') el('layout').value='random';
-    if(el(id+'Out')) el(id+'Out').textContent=control.value;
     if(screenIds.includes(id)){
       const key=el('target').value;
       if(key==='all'){
@@ -314,7 +349,7 @@ el('file').onchange=()=>{
   const ready=()=>{
     if(version!==loadVersion){URL.revokeObjectURL(url);return;}
     useAsset(media,file.name,url);
-    if(video){el('seek').max=media.duration;el('seek').value=0;}
+    if(video){el('seek').max=Number.isFinite(media.duration)?media.duration:1;el('seek').value=0;syncRangeNumber('seek',true);}
   };
   media.addEventListener(video?'loadeddata':'load',ready,{once:true});
   media.addEventListener('error',()=>{URL.revokeObjectURL(url);if(version===loadVersion)setSourceLabel('無法解碼',' '+file.name);},{once:true});
@@ -368,6 +403,55 @@ function clipPath(x,y,w,h,shape,r){
   if(!r||shape==='rect') return 'M'+x+' '+y+'h'+w+'v'+h+'h'+(-w)+'Z';
   return 'M'+(x+r)+' '+y+'H'+(x+w-r)+'Q'+(x+w)+' '+y+' '+(x+w)+' '+(y+r)+'V'+(y+h-r)+'Q'+(x+w)+' '+(y+h)+' '+(x+w-r)+' '+(y+h)+'H'+(x+r)+'Q'+x+' '+(y+h)+' '+x+' '+(y+h-r)+'V'+(y+r)+'Q'+x+' '+y+' '+(x+r)+' '+y+'Z';
 }
+// Work in line-local coordinates: the centerline is always straight.
+// Simplify width only, then interpolate monotonically (no ringing/overshoot).
+function simplifyWidths(points,tolerance){
+  if(points.length<=2) return points;
+  const keep=new Uint8Array(points.length);keep[0]=keep[points.length-1]=1;
+  const stack=[[0,points.length-1]];
+  while(stack.length){
+    const [a,b]=stack.pop();
+    const [u0,w0]=points[a],[u1,w1]=points[b];
+    let worst=tolerance,index=-1;
+    for(let i=a+1;i<b;i++){
+      const [u,w]=points[i];
+      const error=Math.abs(w-(w0+(w1-w0)*(u-u0)/(u1-u0)));
+      if(error>worst){worst=error;index=i;}
+    }
+    if(index!==-1){keep[index]=1;stack.push([a,index],[index,b]);}
+  }
+  return points.filter((_,i)=>keep[i]);
+}
+function widthOutline(samples,pitch,project){
+  const points=simplifyWidths(samples,pitch*.025);
+  if(points.length<2) return '';
+  const slopes=points.slice(1).map(([u,w],i)=>(w-points[i][1])/(u-points[i][0]));
+  const tangents=points.map((_,i)=>{
+    if(i===0) return slopes[0];
+    if(i===points.length-1) return slopes.at(-1);
+    const a=slopes[i-1],b=slopes[i];
+    if(a*b<=0) return 0;
+    const left=points[i][0]-points[i-1][0],right=points[i+1][0]-points[i][0];
+    const weightA=2*right+left,weightB=right+2*left;
+    return (weightA+weightB)/(weightA/a+weightB/b);
+  });
+  const at=(u,w,side)=>project(u,side*w).map(round).join(' ');
+  function edge(side,reverse){
+    let out='';
+    for(let i=reverse?points.length-1:0;reverse?i>0:i<points.length-1;i+=reverse?-1:1){
+      const j=i+(reverse?-1:1),[u0,w0]=points[i],[u1,w1]=points[j],d=(u1-u0)/3;
+      const slope=(w1-w0)/(u1-u0);
+      if(Math.abs(tangents[i]-slope)<1e-8&&Math.abs(tangents[j]-slope)<1e-8){
+        out+='L'+at(u1,w1,side);
+      }else{
+        out+='C'+at(u0+d,w0+d*tangents[i],side)+' '+at(u1-d,w1-d*tangents[j],side)+' '+at(u1,w1,side);
+      }
+    }
+    return out;
+  }
+  const first=points[0],last=points.at(-1);
+  return 'M'+at(...first,1)+edge(1,false)+'L'+at(...last,-1)+edge(-1,true)+'Z';
+}
 function compose(w,h,time,quality){
   const columns=val('cols'),rows=val('rows'),variation=el('layout').value==='random'?val('variation')/100:0;
   const xParts=partitions(columns,w,variation,17);
@@ -419,7 +503,7 @@ function compose(w,h,time,quality){
         return clamp(invert?light:1-light,0,1);
       }
       function marks(a,kind){
-        const ca=Math.cos(a),sa=Math.sin(a),step=kind==='dots'?pitch:clamp(pitch*.12,1,3);
+        const ca=Math.cos(a),sa=Math.sin(a),step=kind==='dots'?pitch:Math.max(1,pitch*.40);
         const normalX=-sa*pitch*.42,normalY=ca*pitch*.42;
         const tangentX=ca*pitch*.30,tangentY=sa*pitch*.30;
         function screenShade(px,py){
@@ -438,48 +522,37 @@ function compose(w,h,time,quality){
         const vMax=Math.max(...corners.map(([dx,dy])=>Math.abs(-dx*sa+dy*ca)))+pitch;
         const paths=[];
         for(let v=-Math.ceil(vMax/pitch)*pitch;v<=vMax;v+=pitch){
-          let upper=[],lower=[];
-          function finishLine(){
-            if(upper.length>1){
-              const points=upper.concat(lower.reverse());
-              let outline='M'+point(points[0]);
-              for(let j=1;j<points.length-1;j++){
-                const [x0,y0]=points[j], [x1,y1]=points[j+1];
-                outline+='Q'+point(points[j])+' '+point([(x0+x1)/2,(y0+y1)/2]);
-              }
-              paths.push(outline+'L'+point(points.at(-1))+'Z');
-            }
-            upper=[];lower=[];
-          }
-          const point=pair=>pair.map(round).join(' ');
+          const project=(u,n)=>[x+sw/2+u*ca-(v+n)*sa,y+sh/2+u*sa+(v+n)*ca];
+          const profile=[];
           for(let u=-Math.ceil(uMax/step)*step;u<=uMax;u+=step){
-            const px=x+sw/2+u*ca-v*sa,py=y+sh/2+u*sa+v*ca;
-            if(px<x-pitch||px>x+sw+pitch||py<y-pitch||py>y+sh+pitch){
-              if(upper.length) finishLine();
-              continue;
-            }
-            // Smooth the full sample footprint before drawing a vector mark.
+            const [px,py]=project(u,0);
+            if(px<x-pitch||px>x+sw+pitch||py<y-pitch||py>y+sh+pitch) continue;
             const dark=screenShade(px,py);
             if(kind==='dots'){
               if(dark<.012) continue;
               const rr=round(pitch*Math.sqrt(dark/Math.PI)*(1+.27*dark**4));
               if(rr>0) paths.push('M'+round(px-rr)+' '+round(py)+'a'+rr+' '+rr+' 0 1 0 '+round(rr*2)+' 0a'+rr+' '+rr+' 0 1 0 '+round(-rr*2)+' 0Z');
-            }else if(dark<.012){
-              if(upper.length){
-                upper.push([px,py]);lower.push([px,py]);
-                finishLine();
-              }
             }else{
-              if(!upper.length){
-                const tip=[px-step*ca*.5,py-step*sa*.5];
-                upper.push(tip);lower.push(tip);
-              }
-              const thick=dark*pitch*(mode==='cross'?.34:.505);
-              upper.push([px-thick*sa,py+thick*ca]);
-              lower.push([px+thick*sa,py-thick*ca]);
+              profile.push([u,dark]);
             }
           }
-          if(upper.length) finishLine();
+          if(kind==='dots'||!profile.length) continue;
+          // Binomial low-pass filter along the line removes fine texture ripples.
+          // Preserve continuous zero-width tips and broad tonal structure.
+          const weights=[1,6,15,20,15,6,1];
+          const limit=pitch*(mode==='cross'?.34:.505);
+          const widths=profile.map(([u],i)=>{
+            const dark=weights.reduce((sum,weight,j)=>sum+weight*profile[clamp(i+j-3,0,profile.length-1)][1],0)/64;
+            return [u,limit*clamp((dark-.012)/.988,0,1)];
+          });
+          for(let i=0;i<widths.length;){
+            if(widths[i][1]<=0){i++;continue;}
+            const start=Math.max(0,i-1);
+            while(i<widths.length&&widths[i][1]>0) i++;
+            const end=Math.min(widths.length-1,i);
+            const outline=widthOutline(widths.slice(start,end+1),pitch,project);
+            if(outline) paths.push(outline);
+          }
         }
         return paths.join('');
       }
@@ -557,7 +630,7 @@ function render(now){
   if((drifting||videoPlaying)&&!dirty&&now-lastFrame<100) return;
   const [w,h]=size(),scale=Math.min(1,1050/Math.max(w,h));
   if(sourceDirty||videoPlaying) readSource(w,h);
-  if(videoPlaying) el('seek').value=asset.currentTime;
+  if(videoPlaying){el('seek').value=asset.currentTime;syncRangeNumber('seek');}
   if(drifting) phase+=Math.min(.16,(now-lastFrame)/1000);
   el('stage').style.setProperty('--ratio',w/h);
   preview.hidden=!original;
@@ -602,7 +675,7 @@ function setSourceLabel(label,suffix='',literal=false){
 function updateStatus(){
   const [w,h]=size();
   const count=val('cols')*val('rows');
-  const version='  /  v14';
+  const version='  /  v15';
   const fullImage=isSingleSlice()
     ?'  /  '+(language==='zh-Hans'?'单切片模式':'單切片模式')
     :'';
